@@ -4,7 +4,8 @@
 //   1. Unity downloads and starts the player: its progress callback fills #unity-progress-bar-full,
 //      which is watched here (the template's own bar is hidden).
 //   2. The game preloads its Addressables bundles before the title menu appears. The canvas stays black
-//      meanwhile; progress is the number of bundles fetched against the count the last visit needed.
+//      meanwhile; progress is the number of distinct bundles seen (network requests, and the loader's
+//      [UnityCache] lines for bundles served from its cache) against the count the last visit needed.
 // The overlay goes away when the title menu is up (WebGLPortCredit logs a line in development builds;
 // otherwise the bundle requests stop) and prints the latest log line underneath the bar.
 (function () {
@@ -13,7 +14,7 @@
   var READY_LOG = "[WebGLPortCredit]";
   var QUIET_MS = 4000;                  // no new bundle for this long: the menu is up
   var DOWNLOAD_SHARE = 0.35;            // part of the bar for phase 1
-  var expected = +localStorage.getItem(COUNT_KEY) || 570;
+  var expected = +localStorage.getItem(COUNT_KEY) || 500;
 
   var css = document.createElement("style");
   css.textContent =
@@ -37,6 +38,16 @@
   var pctEl = box.querySelector(".pct"), fill = box.querySelector(".fill"), logEl = box.querySelector(".log");
   document.body.appendChild(box);
 
+  var seen = {};
+  // Count each bundle once, whether it came from the network or from the loader's cache.
+  function addBundle(url) {
+    var name = url.slice(url.lastIndexOf("/") + 1).split("?")[0];
+    if (seen[name]) return;
+    seen[name] = 1;
+    bundles++;
+    lastBundle = Date.now();
+    render();
+  }
   var unityProgress = 0, started = false, bundles = 0, done = false, lastLog = null, queued = false;
   // Cheap callers only mark the overlay dirty; it is redrawn at most 4 times a second.
   function render() {
@@ -84,9 +95,7 @@
   if (window.PerformanceObserver) {
     try {
       var po = new PerformanceObserver(function (list) {
-        var before = bundles;
-        list.getEntries().forEach(function (e) { if (/\.bundle(\?|$)/.test(e.name)) bundles++; });
-        if (bundles !== before) { lastBundle = Date.now(); render(); }
+        list.getEntries().forEach(function (e) { if (/\.bundle(\?|$)/.test(e.name)) addBundle(e.name); });
       });
       po.observe({ type: "resource", buffered: true });
       observers.push(po);
@@ -99,7 +108,8 @@
     done = true;
     observers.forEach(function (o) { o.disconnect(); });
     for (var level in hooked) console[level] = hooked[level];   // no cost left once the game runs
-    if (bundles > 20) { try { localStorage.setItem(COUNT_KEY, String(bundles)); } catch (e) {} }
+    // A run that saw far fewer bundles than expected (cut short) does not lower the estimate.
+    if (bundles > expected * 0.8) { try { localStorage.setItem(COUNT_KEY, String(bundles)); } catch (e) {} }
     fill.style.width = "100%";
     pctEl.textContent = "Ready";
     box.style.opacity = "0";
@@ -112,6 +122,10 @@
     console[level] = function (msg) {
       orig.apply(console, arguments);
       if (typeof msg === "string" && msg.charCodeAt(0) === 91 && msg.lastIndexOf(READY_LOG, 0) === 0) { finish(); return; }
+      if (typeof msg === "string" && msg.lastIndexOf("[UnityCache]", 0) === 0) {
+        var m = /'([^']+\.bundle)'/.exec(msg);
+        if (m) addBundle(m[1]);
+      }
       lastLog = msg;
       render();
     };
