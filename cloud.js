@@ -7,6 +7,11 @@
 // Unity starts: the build pages wait for window.hksCloudReady before they load the game.
 //   pull: cloud files that are missing locally or newer than the local copy are written to IndexedDB;
 //   push: the whole local set is uploaded every 60 s when it changed, and when the page is hidden.
+//
+// Unity keeps the saves in /idbfs/<md5 of the page URL up to its last "/">, so every build URL (and
+// every domain) has its own folder. The cloud copy stores paths as /idbfs/*/..., and each page maps
+// "*" to its own folder: all builds and addresses share one set of saves. Only build pages sync; the
+// home page only logs in.
 (function () {
   var DB = "/idbfs", STORE = "FILE_DATA", DB_VERSION = 21;
   var isBuild = !!document.getElementById("unity-canvas");
@@ -14,6 +19,45 @@
   // merged: this page holds the cloud saves, so its local set may replace them. late: the game started
   // before the pull finished; Unity will overwrite IndexedDB, so this page neither merges nor pushes.
   var merged = false, late = false;
+
+  // ---------- save folder ----------
+  // MD5 (RFC 1321) of a UTF-8 string, as hex: Unity names the save folder with it.
+  function md5(str) {
+    var bytes = new TextEncoder().encode(str), n = bytes.length;
+    var words = new Uint32Array((((n + 8) >>> 6) + 1) * 16);
+    for (var i = 0; i < n; i++) words[i >> 2] |= bytes[i] << ((i % 4) * 8);
+    words[n >> 2] |= 0x80 << ((n % 4) * 8);
+    words[words.length - 2] = n * 8;
+    var S = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21], K = [];
+    for (i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) | 0;
+    var a0 = 0x67452301, b0 = 0xefcdab89 | 0, c0 = 0x98badcfe | 0, d0 = 0x10325476;
+    for (var off = 0; off < words.length; off += 16) {
+      var a = a0, b = b0, c = c0, d = d0;
+      for (i = 0; i < 64; i++) {
+        var f, g, r = i >> 4;
+        if (r === 0) { f = (b & c) | (~b & d); g = i; }
+        else if (r === 1) { f = (d & b) | (~d & c); g = (5 * i + 1) % 16; }
+        else if (r === 2) { f = b ^ c ^ d; g = (3 * i + 5) % 16; }
+        else { f = c ^ (b | ~d); g = (7 * i) % 16; }
+        var t = d; d = c; c = b;
+        var x = (a + f + K[i] + words[off + g]) | 0, sh = S[r * 4 + (i % 4)];
+        b = (b + ((x << sh) | (x >>> (32 - sh)))) | 0;
+        a = t;
+      }
+      a0 = (a0 + a) | 0; b0 = (b0 + b) | 0; c0 = (c0 + c) | 0; d0 = (d0 + d) | 0;
+    }
+    var hex = "";
+    [a0, b0, c0, d0].forEach(function (v) {
+      for (var j = 0; j < 4; j++) hex += ((v >>> (j * 8)) & 255).toString(16).padStart(2, "0");
+    });
+    return hex;
+  }
+  var pageUrl = location.href.split("#")[0].split("?")[0];
+  var HOME = "/idbfs/" + md5(pageUrl.slice(0, pageUrl.lastIndexOf("/")));
+  var FOLDER = /^\/idbfs\/(\*|[0-9a-f]{32})(?=\/|$)/;
+  function mine(k) { return k === HOME || k.lastIndexOf(HOME + "/", 0) === 0; }
+  function toCloud(k) { return k.replace(FOLDER, "/idbfs/*"); }
+  function toLocal(k) { return k.replace(FOLDER, HOME); }
 
   // ---------- IndexedDB ----------
   function openDb() {
@@ -99,7 +143,13 @@
 
   function pull() {
     return Promise.all([api("saves"), readLocal()]).then(function (res) {
-      var cloud = res[0].files || {}, local = res[1], changed = {};
+      var cloud = {}, local = res[1], changed = {}, files = res[0].files || {};
+      // Cloud paths to this page's folder; older uploads may hold several hashed folders: newest wins.
+      Object.keys(files).forEach(function (k) {
+        if (!FOLDER.test(k)) return;
+        var lk = toLocal(k);
+        if (!cloud[lk] || files[k].t > cloud[lk].t) cloud[lk] = files[k];
+      });
       Object.keys(cloud).forEach(function (k) {
         var f = cloud[k];
         if (local[k] && time(local[k].timestamp) >= f.t) return;
@@ -116,14 +166,18 @@
   function push(beacon) {
     if (!user || !merged || pushing) return Promise.resolve();
     pushing = true;
-    return readLocal().then(function (local) {
+    return readLocal().then(function (all) {
+      var local = {};
+      Object.keys(all).forEach(function (k) { if (mine(k)) local[k] = all[k]; });
+      if (!local[HOME]) return;   // the game has not created its folder yet: nothing to upload
       var sig = signature(local);
       if (sig === lastSig) return;
       var files = {};
       Object.keys(local).forEach(function (k) {
         var f = local[k];
-        files[k] = { t: time(f.timestamp), m: f.mode };
-        if (f.contents) files[k].d = toB64(f.contents);
+        var ck = toCloud(k);
+        files[ck] = { t: time(f.timestamp), m: f.mode };
+        if (f.contents) files[ck].d = toB64(f.contents);
       });
       // Sent base64-encoded: GitHub stores it that way, so the Worker passes it on without work.
       var body = toB64(new TextEncoder().encode(JSON.stringify({ updated: Date.now(), files: files })));
@@ -215,8 +269,7 @@
       render();
       // A running game would overwrite merged saves: reload so they are merged before it starts.
       if (isBuild) { status("Loading cloud saves…"); location.reload(); return; }
-      status("Syncing…");
-      return pull().then(function () { return push(); });
+      status("Logged in");   // the home page has no game folder: saves sync on the build pages
     }).catch(function (e2) { err.textContent = e2.message; });
   });
 
@@ -229,11 +282,10 @@
     box.hidden = false;                       // the API exists (Worker); a plain file server has none
     user = data.user;
     render();
-    if (!user) return;
+    if (!user || !isBuild) return;
     status("Syncing…");
     return pull().then(function (n) {
       status(n ? "Loaded " + n + " file(s) from cloud" : "Cloud saves up to date");
-      if (!isBuild) return push();
     });
   }).catch(function (e) {
     if (user) status("Cloud sync failed");
