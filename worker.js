@@ -135,14 +135,27 @@ async function ghRead(env, path) {
   const r = await ghFetch(env, path);
   return r ? r.text() : null;
 }
+// The blob sha of a file, or undefined if it does not exist. Read from its folder's listing, which
+// has every entry's sha but no contents (a file's own metadata request depends on its size).
+async function ghSha(env, path) {
+  const slash = path.lastIndexOf("/");
+  const dir = slash < 0 ? "" : path.slice(0, slash), name = path.slice(slash + 1);
+  const r = await fetch(ghUrl(env, dir) + "?ref=" + (env.SAVE_BRANCH || "main") + "&t=" + Date.now(),
+    { headers: ghHeaders(env, "application/vnd.github+json"), cf: { cacheTtl: 0 } });
+  if (r.status === 404) return undefined;
+  if (!r.ok) throw new Error("GitHub list " + r.status);
+  const list = await r.json();
+  const entry = Array.isArray(list) ? list.find(e => e.name === name) : null;
+  return entry ? entry.sha : undefined;
+}
 // content is already base64. Saves are several MB and the free plan gives a Worker ~10 ms of CPU per
 // request, so this only joins strings: the browser encodes, the Worker never touches the bytes.
 async function ghWrite(env, path, content, message) {
   const branch = env.SAVE_BRANCH || "main";
-  for (let attempt = 0; attempt < 2; attempt++) {
-    // The current blob sha is needed to replace a file; a 409/422 means it changed meanwhile: retry once.
-    const head = await fetch(ghUrl(env, path) + "?ref=" + branch, { headers: ghHeaders(env, "application/vnd.github.object+json") });
-    const sha = head.ok ? (await head.json()).sha : undefined;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    // Replacing a file needs its current blob sha. A 409 means it changed meanwhile, a 422 that the sha
+    // was missing: look it up again and retry.
+    const sha = await ghSha(env, path);
     const r = await fetch(ghUrl(env, path), {
       method: "PUT",
       headers: { ...ghHeaders(env, "application/vnd.github+json"), "Content-Type": "application/json" },
@@ -150,11 +163,9 @@ async function ghWrite(env, path, content, message) {
         (sha ? ',"sha":' + JSON.stringify(sha) : "") + ',"content":"' + content + '"}',
     });
     if (r.ok) return;
-    if (r.status !== 409) {
-      const detail = (await r.text()).slice(0, 300);
-      console.log("GitHub write failed", r.status, "sha:", sha || "none", "head:", head.status, detail);
-      throw new Error("GitHub write " + r.status + " " + detail);
-    }
+    const detail = (await r.text()).slice(0, 300);
+    console.log("GitHub write failed", r.status, "sha:", sha || "none", detail);
+    if (r.status !== 409 && r.status !== 422) throw new Error("GitHub write " + r.status + " " + detail);
   }
   throw new Error("GitHub write conflict");
 }
