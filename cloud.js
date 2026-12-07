@@ -56,7 +56,17 @@
   }
 
   // ---------- encoding ----------
+  // IndexedDB may hold file contents as any typed array, an ArrayBuffer or a plain array: always encode
+  // the raw bytes (String.fromCharCode on Int8/Uint16/... values would leave the Latin-1 range btoa needs).
+  function bytesOf(x) {
+    if (x instanceof Uint8Array) return x;
+    if (x instanceof ArrayBuffer) return new Uint8Array(x);
+    if (ArrayBuffer.isView(x)) return new Uint8Array(x.buffer, x.byteOffset, x.byteLength);
+    if (typeof x === "string") return new TextEncoder().encode(x);
+    return Uint8Array.from(x, function (v) { return v & 255; });
+  }
   function toB64(bytes) {
+    bytes = bytesOf(bytes);
     var s = "";
     for (var i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
     return btoa(s);
@@ -70,7 +80,7 @@
   function signature(files) {
     return Object.keys(files).sort().map(function (k) {
       var f = files[k];
-      return k + ":" + time(f.timestamp) + ":" + (f.contents ? f.contents.length : -1);
+      return k + ":" + time(f.timestamp) + ":" + (f.contents ? (f.contents.byteLength != null ? f.contents.byteLength : f.contents.length) : -1);
     }).join("|");
   }
 
