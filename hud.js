@@ -18,13 +18,12 @@
   var css = document.createElement("style");
   css.textContent =
     "#unity-loading-bar{display:none!important}" +
-    "#hks-load{position:fixed;inset:0;z-index:2147483646;display:flex;flex-direction:column;align-items:center;" +
-    "justify-content:center;gap:10px;background:#000;color:#ddd;font:12px/1.4 -apple-system,system-ui,sans-serif;" +
-    "transition:opacity .4s}" +
-    "#hks-load .track{width:260px;height:2px;background:rgba(255,255,255,.15);overflow:hidden}" +
+    "#hks-load{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:2147483646;width:300px;" +
+    "display:flex;flex-direction:column;gap:7px;padding:10px 14px;border-radius:10px;pointer-events:none;" +
+    "background:rgba(0,0,0,.6);color:#ddd;font:12px/1.4 -apple-system,system-ui,sans-serif;transition:opacity .4s}" +
+    "#hks-load .track{height:2px;background:rgba(255,255,255,.15);overflow:hidden}" +
     "#hks-load .fill{height:100%;width:0;background:#eee;transition:width .2s}" +
-    "#hks-load .pct{font-size:13px;letter-spacing:.06em}" +
-    "#hks-load .log{max-width:80vw;color:#777;font:11px/1.4 ui-monospace,Menlo,monospace;white-space:nowrap;" +
+    "#hks-load .log{color:#888;font:11px/1.4 ui-monospace,Menlo,monospace;white-space:nowrap;" +
     "overflow:hidden;text-overflow:ellipsis;min-height:1.4em}" +
     "#hks-fps{position:fixed;top:8px;left:8px;z-index:2147483647;padding:6px 10px;border-radius:999px;" +
     "background:rgba(0,0,0,.55);color:#eee;font:12px/1 ui-monospace,Menlo,monospace;cursor:pointer;user-select:none}" +

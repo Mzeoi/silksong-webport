@@ -170,8 +170,14 @@
     if (user) form.hidden = true;
   }
 
-  // Keep the game from reacting to typing and clicks in the panel.
-  ["keydown", "keyup", "keypress"].forEach(function (t) { box.addEventListener(t, function (e) { e.stopPropagation(); }); });
+  // Unity listens for keys on window (capture phase) and calls preventDefault, which blocks typing in the
+  // panel's inputs. This script runs before the Unity loader, so a capture listener on window added here
+  // runs first and keeps key events aimed at the panel away from the game.
+  ["keydown", "keyup", "keypress"].forEach(function (t) {
+    window.addEventListener(t, function (e) {
+      if (e.target && e.target.nodeType === 1 && box.contains(e.target)) e.stopImmediatePropagation();
+    }, true);
+  });
 
   btn.addEventListener("click", function () {
     if (!user) {
