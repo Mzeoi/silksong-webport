@@ -66,6 +66,24 @@ async function homePage() {
   return new Response(resp.body, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" } });
 }
 
+// Response headers for content proxied from raw.githubusercontent.com. The upstream headers are not
+// copied: GitHub sends "Content-Security-Policy: default-src 'none'; sandbox" (and X-Frame-Options:
+// deny), which would stop the build pages from running the Unity loader at all.
+function proxyHeaders(upstream, type) {
+  const headers = new Headers();
+  headers.set("Content-Type", type);
+  headers.set("Cache-Control", "no-cache");
+  headers.set("Access-Control-Allow-Origin", "*");
+  for (const name of ["ETag", "Last-Modified"]) {
+    const value = upstream.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  // fetch() decodes gzip/br from upstream, so its Content-Length only matches an unencoded body.
+  const length = upstream.headers.get("Content-Length");
+  if (length && !upstream.headers.get("Content-Encoding")) headers.set("Content-Length", length);
+  return headers;
+}
+
 export default {
   async fetch(request) {
     const url = new URL(request.url);
@@ -93,9 +111,7 @@ export default {
       const indexPath = githubPath ? githubPath + "/index.html" : "index.html";
       const indexResp = await fetch(RAW + encodePath(indexPath), { cf: { cacheTtl: 60, cacheEverything: true } });
       if (indexResp.ok) {
-        const headers = new Headers(indexResp.headers);
-        headers.set("Content-Type","text/html; charset=utf-8");
-        headers.set("Cache-Control","no-cache");
+        const headers = proxyHeaders(indexResp, "text/html; charset=utf-8");
         return new Response(request.method === "HEAD" ? null : indexResp.body,{status:200,headers});
       }
       const listing = await directoryListing(githubPath);
@@ -106,10 +122,7 @@ export default {
     // Serve file bodies as streams; large WebGL assets are not buffered into Worker memory.
     const upstream = await fetch(RAW + encodePath(githubPath), { cf: { cacheTtl: 60, cacheEverything: true } });
     if (upstream.ok) {
-      const headers = new Headers(upstream.headers);
-      headers.set("Content-Type",contentType(path));
-      headers.set("Cache-Control","no-cache");
-      headers.set("Access-Control-Allow-Origin","*");
+      const headers = proxyHeaders(upstream, contentType(path));
       if (path.endsWith(".gz")) headers.set("Content-Encoding","gzip");
       else if (path.endsWith(".br")) headers.set("Content-Encoding","br");
       return new Response(request.method === "HEAD" ? null : upstream.body,{status:upstream.status,headers});
