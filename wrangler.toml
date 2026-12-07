@@ -2,6 +2,8 @@ name = "silksong-webport"
 main = "worker.js"
 compatibility_date = "2026-12-06"
 workers_dev = true
+# Keep variables added in the dashboard (GH_SECRET) when deploying.
+keep_vars = true
 
 [observability]
 enabled = true

@@ -89,7 +89,7 @@ function proxyHeaders(upstream, type) {
 //   auth.json            {"username", "salt", "iterations", "hash", "secret"}  PBKDF2-SHA256 of the password;
 //                        "secret" signs the session cookies. There is one account and no sign-up.
 //   saves/<user>.json    the game's IndexedDB save files (written by cloud.js); each upload is a commit
-// The Worker reaches it with the secret GITHUB_TOKEN (wrangler secret put GITHUB_TOKEN): a fine-grained
+// The Worker reaches it with the secret GITHUB_TOKEN or GH_SECRET (set in the dashboard): a fine-grained
 // token with "Contents: read and write" on that repository only. The browser never sees it.
 const COOKIE = "hks_session";
 const SESSION_DAYS = 30;
@@ -115,7 +115,7 @@ function sameBytes(a, b) {
 }
 function ghHeaders(env, accept) {
   return {
-    "Authorization": "Bearer " + env.GITHUB_TOKEN,
+    "Authorization": "Bearer " + String(env.GITHUB_TOKEN || env.GH_SECRET).trim(),
     "Accept": accept,
     "User-Agent": "silksong-webport-worker",
     "X-GitHub-Api-Version": "2022-11-28",
@@ -151,7 +151,7 @@ async function ghWrite(env, path, text, message) {
 
 let authCache = null, authTime = 0;
 async function loadAuth(env) {
-  if (!env.GITHUB_TOKEN || !env.SAVE_REPO) return null;
+  if (!(env.GITHUB_TOKEN || env.GH_SECRET) || !env.SAVE_REPO) return null;
   if (authCache && Date.now() - authTime < 5 * 60 * 1000) return authCache;
   const text = await ghRead(env, "auth.json");
   authCache = text ? JSON.parse(text) : null;
@@ -188,8 +188,13 @@ function sessionCookie(value, maxAge, secure) {
 
 async function handleApi(request, env, path) {
   let auth;
-  try { auth = await loadAuth(env); } catch (e) { return json({ error: "Cloud storage unavailable" }, 502); }
-  if (!auth) return json({ error: "Cloud saves are not configured" }, 503);
+  try { auth = await loadAuth(env); } catch (e) { return json({ error: "Cloud storage unavailable: " + e.message }, 502); }
+  if (!auth) {
+    const hasToken = !!(env.GITHUB_TOKEN || env.GH_SECRET);
+    return json({ error: hasToken
+      ? "The GitHub token cannot read auth.json in " + env.SAVE_REPO + " (check the token's repository access)"
+      : "Cloud saves are not configured" }, 503);
+  }
   const secure = new URL(request.url).protocol === "https:";
 
   if (path === "api/login" && request.method === "POST") {
