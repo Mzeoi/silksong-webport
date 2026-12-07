@@ -1,12 +1,12 @@
 // LOGIN button (top right) and cloud saves. Loaded by home.html and by the build pages, before the
-// Unity loader. The Worker keeps one account and the saves in R2 (see worker.js, /api/*).
+// Unity loader. The Worker keeps one account and the saves in a private GitHub repository (worker.js, /api/*).
 //
 // The game keeps its save files in IndexedDB "/idbfs" (Emscripten IDBFS: store FILE_DATA, key = path,
 // value = {timestamp, mode, contents}). Unity copies that database into memory when it starts and
 // writes the memory copy back over it every few seconds, so cloud saves can only be merged in before
 // Unity starts: the build pages wait for window.hksCloudReady before they load the game.
 //   pull: cloud files that are missing locally or newer than the local copy are written to IndexedDB;
-//   push: the whole local set is uploaded every 30 s when it changed, and when the page is hidden.
+//   push: the whole local set is uploaded every 60 s when it changed, and when the page is hidden.
 (function () {
   var DB = "/idbfs", STORE = "FILE_DATA", DB_VERSION = 21;
   var isBuild = !!document.getElementById("unity-canvas");
@@ -233,7 +233,7 @@
 
   if (isBuild) {
     ready.then(function () {
-      setInterval(function () { push(); }, 30000);
+      setInterval(function () { push(); }, 60000);   // each upload is a commit
       document.addEventListener("visibilitychange", function () { if (document.visibilityState === "hidden") push(true); });
       window.addEventListener("pagehide", function () { push(true); });
     });

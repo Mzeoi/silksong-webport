@@ -84,17 +84,24 @@ function proxyHeaders(upstream, type) {
   return headers;
 }
 
-// ---- Login and cloud saves (R2) ----
-// R2 (binding SAVES) holds:
+// ---- Login and cloud saves (private GitHub repository) ----
+// The repository SAVE_REPO (wrangler.toml) holds:
 //   auth.json            {"username", "salt", "iterations", "hash", "secret"}  PBKDF2-SHA256 of the password;
 //                        "secret" signs the session cookies. There is one account and no sign-up.
-//   saves/<user>.json    the game's IndexedDB save files (written by cloud.js)
+//   saves/<user>.json    the game's IndexedDB save files (written by cloud.js); each upload is a commit
+// The Worker reaches it with the secret GITHUB_TOKEN (wrangler secret put GITHUB_TOKEN): a fine-grained
+// token with "Contents: read and write" on that repository only. The browser never sees it.
 const COOKIE = "hks_session";
 const SESSION_DAYS = 30;
-const MAX_SAVE_BYTES = 64 * 1024 * 1024;
+const MAX_SAVE_BYTES = 40 * 1024 * 1024;   // GitHub contents API limit, with base64 overhead
 const enc = new TextEncoder();
 
-function b64(bytes) { let s = ""; for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b); return btoa(s); }
+function b64(bytes) {
+  const u8 = new Uint8Array(bytes);
+  let s = "";
+  for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+  return btoa(s);
+}
 function unb64(str) { return Uint8Array.from(atob(str), c => c.charCodeAt(0)); }
 function b64url(bytes) { return b64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
 function json(data, status = 200, extra = {}) {
@@ -106,10 +113,50 @@ function sameBytes(a, b) {
   for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
   return diff === 0;
 }
+function ghHeaders(env, accept) {
+  return {
+    "Authorization": "Bearer " + env.GITHUB_TOKEN,
+    "Accept": accept,
+    "User-Agent": "silksong-webport-worker",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+}
+function ghUrl(env, path) {
+  return `https://api.github.com/repos/${env.SAVE_REPO}/contents/${encodePath(path)}`;
+}
+// File text, or null when the file does not exist.
+async function ghRead(env, path) {
+  const r = await fetch(ghUrl(env, path) + "?ref=" + (env.SAVE_BRANCH || "main"), { headers: ghHeaders(env, "application/vnd.github.raw+json") });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error("GitHub read " + r.status);
+  return r.text();
+}
+async function ghWrite(env, path, text, message) {
+  const branch = env.SAVE_BRANCH || "main";
+  const content = b64(enc.encode(text));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    // The current blob sha is needed to replace a file; a 409/422 means it changed meanwhile: retry once.
+    const head = await fetch(ghUrl(env, path) + "?ref=" + branch, { headers: ghHeaders(env, "application/vnd.github.object+json") });
+    const sha = head.ok ? (await head.json()).sha : undefined;
+    const r = await fetch(ghUrl(env, path), {
+      method: "PUT",
+      headers: { ...ghHeaders(env, "application/vnd.github+json"), "Content-Type": "application/json" },
+      body: JSON.stringify({ message, content, branch, sha }),
+    });
+    if (r.ok) return;
+    if (r.status !== 409 && r.status !== 422) throw new Error("GitHub write " + r.status);
+  }
+  throw new Error("GitHub write conflict");
+}
+
+let authCache = null, authTime = 0;
 async function loadAuth(env) {
-  if (!env.SAVES) return null;
-  const obj = await env.SAVES.get("auth.json");
-  return obj ? obj.json() : null;
+  if (!env.GITHUB_TOKEN || !env.SAVE_REPO) return null;
+  if (authCache && Date.now() - authTime < 5 * 60 * 1000) return authCache;
+  const text = await ghRead(env, "auth.json");
+  authCache = text ? JSON.parse(text) : null;
+  authTime = Date.now();
+  return authCache;
 }
 async function pbkdf2(password, salt, iterations) {
   const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
@@ -140,7 +187,8 @@ function sessionCookie(value, maxAge, secure) {
 }
 
 async function handleApi(request, env, path) {
-  const auth = await loadAuth(env);
+  let auth;
+  try { auth = await loadAuth(env); } catch (e) { return json({ error: "Cloud storage unavailable" }, 502); }
   if (!auth) return json({ error: "Cloud saves are not configured" }, 503);
   const secure = new URL(request.url).protocol === "https:";
 
@@ -165,15 +213,17 @@ async function handleApi(request, env, path) {
 
   const key = "saves/" + user + ".json";
   if (path === "api/saves" && request.method === "GET") {
-    const obj = await env.SAVES.get(key);
-    if (!obj) return json({ files: {} });
-    return new Response(obj.body, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } });
+    let text;
+    try { text = await ghRead(env, key); } catch (e) { return json({ error: "Cloud storage unavailable" }, 502); }
+    if (!text) return json({ files: {} });
+    return new Response(text, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } });
   }
   if (path === "api/saves" && request.method === "PUT") {
     const text = await request.text();
     if (text.length > MAX_SAVE_BYTES) return json({ error: "Too large" }, 413);
     try { if (typeof JSON.parse(text).files !== "object") throw 0; } catch { return json({ error: "Bad request" }, 400); }
-    await env.SAVES.put(key, text, { httpMetadata: { contentType: "application/json" } });
+    try { await ghWrite(env, key, text, "Save " + new Date().toISOString()); }
+    catch (e) { return json({ error: "Cloud storage unavailable" }, 502); }
     return json({ ok: true });
   }
   return json({ error: "Not found" }, 404);
