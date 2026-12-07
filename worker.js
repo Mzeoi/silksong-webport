@@ -59,24 +59,11 @@ async function directoryListing(path) {
     headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" }
   });
 }
+// The home page is home.html from the repository: it reads builds.json itself.
 async function homePage() {
-  const resp = await fetch(RAW + "builds.json", { cf: { cacheTtl: 60, cacheEverything: true } });
-  if (!resp.ok) return new Response("Unable to load builds.json", { status: 502 });
-  const builds = await resp.json();
-  const valid = [];
-  for (const build of builds) {
-    if (!build || typeof build.folder !== "string") continue;
-    const check = await fetch(RAW + encodePath(build.folder) + "/index.html", { method: "HEAD" });
-    if (check.ok) valid.push(build);
-  }
-  const items = valid.map(b => {
-    const folder = escapeHtml(b.folder);
-    const name = escapeHtml(b.name || b.folder);
-    const desc = escapeHtml(b.description || "").replace(/\n/g, "<br>");
-    return `<li><a href="/${folder}/">${name}</a><p>${desc}</p></li>`;
-  }).join("") || "<li>builds.json 里没有可用的 build</li>";
-  const html = `<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Builds</title><style>body{font:16px/1.6 -apple-system,system-ui,sans-serif;max-width:560px;margin:80px auto;padding:0 20px;color:#222}h1{font-size:20px;font-weight:500;margin-bottom:40px}ul{list-style:none;padding:0}li{margin-bottom:32px}a{color:inherit;font-weight:500}p{margin:4px 0 0;color:#777}</style></head><body><h1>Builds</h1><ul>${items}</ul></body></html>`;
-  return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" } });
+  const resp = await fetch(RAW + "home.html", { cf: { cacheTtl: 60, cacheEverything: true } });
+  if (!resp.ok) return new Response("Unable to load home.html", { status: 502 });
+  return new Response(resp.body, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" } });
 }
 
 export default {

@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hollow Knight: Silksong — WebGL</title>
+<style>
+  body { font: 16px/1.6 -apple-system, system-ui, sans-serif; max-width: 560px; margin: 80px auto; padding: 0 20px; color: #222; }
+  h1 { font-size: 20px; font-weight: 500; margin-bottom: 8px; }
+  #mem { color: #777; margin: 0 0 40px; }
+  ul { list-style: none; padding: 0; }
+  li { margin-bottom: 32px; }
+  a { color: inherit; font-weight: 500; }
+  li p { margin: 4px 0 0; color: #777; }
+  .tag { font-size: 12px; color: #777; border: 1px solid #ddd; border-radius: 999px; padding: 1px 8px; margin-left: 8px; font-weight: 400; }
+  #forget { font-size: 14px; color: #777; }
+</style>
+</head>
+<body>
+<h1>Builds</h1>
+<p id="mem"></p>
+<ul id="list"></ul>
+<p><a id="forget" href="#" hidden>Forget my choice</a></p>
+<script>
+(function () {
+  var KEY = "hks.build";
+  var stay = new URLSearchParams(location.search).has("home");   // "Home" from a build: no redirect
+  var mem = navigator.deviceMemory;                                 // GB, Chromium only; capped at 8
+
+  function get() { try { return localStorage.getItem(KEY); } catch (e) { return null; } }
+  function set(v) { try { v ? localStorage.setItem(KEY, v) : localStorage.removeItem(KEY); } catch (e) {} }
+  function byMemory() {
+    if (!mem) return null;
+    if (mem > 6) return "Build_01";
+    if (mem >= 3) return "Build_02";
+    return null;
+  }
+
+  var memText = document.getElementById("mem");
+  var auto = byMemory();
+  memText.textContent = !mem
+    ? "This browser does not report its memory. Pick a build below."
+    : "Detected memory: " + (mem >= 8 ? "8 GB or more" : "about " + mem + " GB") +
+      (auto ? "." : ". That is below 3 GB, so pick a build below.");
+
+  fetch("builds.json", { cache: "no-cache" }).then(function (r) { return r.json(); }).then(function (builds) {
+    var folders = builds.map(function (b) { return b.folder; });
+    var saved = get();
+    if (saved && folders.indexOf(saved) < 0) { set(null); saved = null; }
+    var target = saved || auto;
+    if (!stay && target) { location.replace(target + "/"); return; }
+
+    var list = document.getElementById("list");
+    builds.forEach(function (b) {
+      var li = document.createElement("li");
+      var a = document.createElement("a");
+      a.href = b.folder + "/";
+      a.textContent = b.name || b.folder;
+      a.addEventListener("click", function () { set(b.folder); });
+      li.appendChild(a);
+      var tag = b.folder === saved ? "Your choice" : b.folder === auto ? "Recommended" : "";
+      if (tag) {
+        var t = document.createElement("span");
+        t.className = "tag";
+        t.textContent = tag;
+        li.appendChild(t);
+      }
+      var p = document.createElement("p");
+      p.textContent = b.description || "";
+      li.appendChild(p);
+      list.appendChild(li);
+    });
+
+    var forget = document.getElementById("forget");
+    forget.hidden = !saved;
+    forget.addEventListener("click", function (e) {
+      e.preventDefault();
+      set(null);
+      location.replace(location.pathname + "?home");
+    });
+  });
+})();
+</script>
+</body>
+</html>
