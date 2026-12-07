@@ -115,10 +115,11 @@
         files[k] = { t: time(f.timestamp), m: f.mode };
         if (f.contents) files[k].d = toB64(f.contents);
       });
-      var body = JSON.stringify({ updated: Date.now(), files: files });
+      // Sent base64-encoded: GitHub stores it that way, so the Worker passes it on without work.
+      var body = toB64(new TextEncoder().encode(JSON.stringify({ updated: Date.now(), files: files })));
       return api("saves", {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "text/plain" },
         body: body,
         keepalive: !!beacon && body.length < 60000,
       }).then(function () {
@@ -126,7 +127,7 @@
         status("Saved to cloud " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
       });
     }).catch(function (e) {
-      status("Cloud save failed");
+      status("Cloud save failed: " + e.message);
       console.warn("[cloud]", e);
     }).then(function () { pushing = false; });
   }

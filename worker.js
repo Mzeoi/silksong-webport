@@ -124,16 +124,21 @@ function ghHeaders(env, accept) {
 function ghUrl(env, path) {
   return `https://api.github.com/repos/${env.SAVE_REPO}/contents/${encodePath(path)}`;
 }
-// File text, or null when the file does not exist.
-async function ghRead(env, path) {
+// The file's raw Response (body not read), or null when the file does not exist.
+async function ghFetch(env, path) {
   const r = await fetch(ghUrl(env, path) + "?ref=" + (env.SAVE_BRANCH || "main"), { headers: ghHeaders(env, "application/vnd.github.raw+json") });
   if (r.status === 404) return null;
   if (!r.ok) throw new Error("GitHub read " + r.status);
-  return r.text();
+  return r;
 }
-async function ghWrite(env, path, text, message) {
+async function ghRead(env, path) {
+  const r = await ghFetch(env, path);
+  return r ? r.text() : null;
+}
+// content is already base64. Saves are several MB and the free plan gives a Worker ~10 ms of CPU per
+// request, so this only joins strings: the browser encodes, the Worker never touches the bytes.
+async function ghWrite(env, path, content, message) {
   const branch = env.SAVE_BRANCH || "main";
-  const content = b64(enc.encode(text));
   for (let attempt = 0; attempt < 2; attempt++) {
     // The current blob sha is needed to replace a file; a 409/422 means it changed meanwhile: retry once.
     const head = await fetch(ghUrl(env, path) + "?ref=" + branch, { headers: ghHeaders(env, "application/vnd.github.object+json") });
@@ -141,10 +146,11 @@ async function ghWrite(env, path, text, message) {
     const r = await fetch(ghUrl(env, path), {
       method: "PUT",
       headers: { ...ghHeaders(env, "application/vnd.github+json"), "Content-Type": "application/json" },
-      body: JSON.stringify({ message, content, branch, sha }),
+      body: '{"message":' + JSON.stringify(message) + ',"branch":' + JSON.stringify(branch) +
+        (sha ? ',"sha":' + JSON.stringify(sha) : "") + ',"content":"' + content + '"}',
     });
     if (r.ok) return;
-    if (r.status !== 409 && r.status !== 422) throw new Error("GitHub write " + r.status);
+    if (r.status !== 409) throw new Error("GitHub write " + r.status);
   }
   throw new Error("GitHub write conflict");
 }
@@ -218,17 +224,19 @@ async function handleApi(request, env, path) {
 
   const key = "saves/" + user + ".json";
   if (path === "api/saves" && request.method === "GET") {
-    let text;
-    try { text = await ghRead(env, key); } catch (e) { return json({ error: "Cloud storage unavailable" }, 502); }
-    if (!text) return json({ files: {} });
-    return new Response(text, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } });
+    let r;
+    try { r = await ghFetch(env, key); } catch (e) { return json({ error: "Cloud storage unavailable: " + e.message }, 502); }
+    if (!r) return json({ files: {} });
+    // Streamed through unread (no CPU spent on the save data).
+    return new Response(r.body, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } });
   }
   if (path === "api/saves" && request.method === "PUT") {
-    const text = await request.text();
-    if (text.length > MAX_SAVE_BYTES) return json({ error: "Too large" }, 413);
-    try { if (typeof JSON.parse(text).files !== "object") throw 0; } catch { return json({ error: "Bad request" }, 400); }
-    try { await ghWrite(env, key, text, "Save " + new Date().toISOString()); }
-    catch (e) { return json({ error: "Cloud storage unavailable" }, 502); }
+    // Body: the save JSON, base64-encoded by cloud.js (GitHub's contents API takes base64).
+    const content = await request.text();
+    if (content.length > MAX_SAVE_BYTES) return json({ error: "Too large" }, 413);
+    if (!content || !/^[A-Za-z0-9+/]/.test(content)) return json({ error: "Bad request" }, 400);
+    try { await ghWrite(env, key, content, "Save " + new Date().toISOString()); }
+    catch (e) { return json({ error: "Cloud storage unavailable: " + e.message }, 502); }
     return json({ ok: true });
   }
   return json({ error: "Not found" }, 404);
