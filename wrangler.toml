@@ -5,3 +5,8 @@ workers_dev = true
 
 [observability]
 enabled = true
+
+# Login and cloud saves. auth.json (the one account) and saves/<user>.json live in this bucket.
+[[r2_buckets]]
+binding = "SAVES"
+bucket_name = "silksong-webport"

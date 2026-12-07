@@ -84,9 +84,105 @@ function proxyHeaders(upstream, type) {
   return headers;
 }
 
+// ---- Login and cloud saves (R2) ----
+// R2 (binding SAVES) holds:
+//   auth.json            {"username", "salt", "iterations", "hash", "secret"}  PBKDF2-SHA256 of the password;
+//                        "secret" signs the session cookies. There is one account and no sign-up.
+//   saves/<user>.json    the game's IndexedDB save files (written by cloud.js)
+const COOKIE = "hks_session";
+const SESSION_DAYS = 30;
+const MAX_SAVE_BYTES = 64 * 1024 * 1024;
+const enc = new TextEncoder();
+
+function b64(bytes) { let s = ""; for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b); return btoa(s); }
+function unb64(str) { return Uint8Array.from(atob(str), c => c.charCodeAt(0)); }
+function b64url(bytes) { return b64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
+function json(data, status = 200, extra = {}) {
+  return new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...extra } });
+}
+function sameBytes(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+async function loadAuth(env) {
+  if (!env.SAVES) return null;
+  const obj = await env.SAVES.get("auth.json");
+  return obj ? obj.json() : null;
+}
+async function pbkdf2(password, salt, iterations) {
+  const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations }, key, 256));
+}
+async function hmac(secret, data) {
+  const key = await crypto.subtle.importKey("raw", unb64(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(data)));
+}
+async function makeSession(auth) {
+  const payload = b64url(enc.encode(JSON.stringify({ u: auth.username, exp: Date.now() + SESSION_DAYS * 864e5 })));
+  return payload + "." + b64url(await hmac(auth.secret, payload));
+}
+// Returns the user name of a valid session cookie, or null.
+async function sessionUser(request, auth) {
+  if (!auth) return null;
+  const cookie = (request.headers.get("Cookie") || "").split(/;\s*/).find(c => c.startsWith(COOKIE + "="));
+  if (!cookie) return null;
+  const [payload, sig] = cookie.slice(COOKIE.length + 1).split(".");
+  if (!payload || !sig) return null;
+  if (!sameBytes(enc.encode(sig), enc.encode(b64url(await hmac(auth.secret, payload))))) return null;
+  let data;
+  try { data = JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/"))); } catch { return null; }
+  return data.u === auth.username && data.exp > Date.now() ? data.u : null;
+}
+function sessionCookie(value, maxAge, secure) {
+  return `${COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}` + (secure ? "; Secure" : "");
+}
+
+async function handleApi(request, env, path) {
+  const auth = await loadAuth(env);
+  if (!auth) return json({ error: "Cloud saves are not configured" }, 503);
+  const secure = new URL(request.url).protocol === "https:";
+
+  if (path === "api/login" && request.method === "POST") {
+    let body;
+    try { body = await request.json(); } catch { return json({ error: "Bad request" }, 400); }
+    const hash = await pbkdf2(String(body.password || ""), unb64(auth.salt), auth.iterations);
+    const ok = sameBytes(enc.encode(String(body.username || "")), enc.encode(auth.username)) & sameBytes(hash, unb64(auth.hash));
+    if (!ok) {
+      await new Promise(r => setTimeout(r, 1000));   // slow down guessing
+      return json({ error: "Wrong username or password" }, 401);
+    }
+    return json({ user: auth.username }, 200, { "Set-Cookie": sessionCookie(await makeSession(auth), SESSION_DAYS * 86400, secure) });
+  }
+  if (path === "api/logout" && request.method === "POST") {
+    return json({ user: null }, 200, { "Set-Cookie": sessionCookie("", 0, secure) });
+  }
+
+  const user = await sessionUser(request, auth);
+  if (path === "api/me" && request.method === "GET") return json({ user });
+  if (!user) return json({ error: "Not logged in" }, 401);
+
+  const key = "saves/" + user + ".json";
+  if (path === "api/saves" && request.method === "GET") {
+    const obj = await env.SAVES.get(key);
+    if (!obj) return json({ files: {} });
+    return new Response(obj.body, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } });
+  }
+  if (path === "api/saves" && request.method === "PUT") {
+    const text = await request.text();
+    if (text.length > MAX_SAVE_BYTES) return json({ error: "Too large" }, 413);
+    try { if (typeof JSON.parse(text).files !== "object") throw 0; } catch { return json({ error: "Bad request" }, 400); }
+    await env.SAVES.put(key, text, { httpMetadata: { contentType: "application/json" } });
+    return json({ ok: true });
+  }
+  return json({ error: "Not found" }, 404);
+}
+
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname.startsWith("/api/")) return handleApi(request, env, url.pathname.slice(1));
     if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method Not Allowed", {status:405,headers:{Allow:"GET, HEAD"}});
     let rawPath;
     try { rawPath = decodeURIComponent(url.pathname.slice(1)); } catch { return new Response("Bad Request",{status:400}); }

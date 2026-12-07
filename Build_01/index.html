@@ -23,6 +23,7 @@
         <div id="unity-build-title">Silksong Research Build</div>
       </div>
     </div>
+    <script src="../cloud.js"></script>
     <script>
       var canvas = document.querySelector("#unity-canvas");
 
@@ -120,7 +121,8 @@
               });
             };
 
-      document.body.appendChild(script);
+      // Cloud saves are merged into IndexedDB before the game reads it (../cloud.js).
+      (window.hksCloudReady || Promise.resolve()).then(() => document.body.appendChild(script));
 
     </script>
     <script src="../switcher.js" defer></script>
