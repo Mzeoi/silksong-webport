@@ -150,7 +150,11 @@ async function ghWrite(env, path, content, message) {
         (sha ? ',"sha":' + JSON.stringify(sha) : "") + ',"content":"' + content + '"}',
     });
     if (r.ok) return;
-    if (r.status !== 409) throw new Error("GitHub write " + r.status);
+    if (r.status !== 409) {
+      const detail = (await r.text()).slice(0, 300);
+      console.log("GitHub write failed", r.status, "sha:", sha || "none", "head:", head.status, detail);
+      throw new Error("GitHub write " + r.status + " " + detail);
+    }
   }
   throw new Error("GitHub write conflict");
 }
