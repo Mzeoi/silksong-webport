@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en-us">
+  <head><!-- silksong-lowspec --><script>
+(function () {
+  var q = new URLSearchParams(location.search), r = q.get('res');
+  var cap = r === 'native' ? 0 : (parseInt(r, 10) || 720);
+  var canvasEl = null, module = null;
+  function ratio() {
+    var native = window.devicePixelRatio || 1;
+    if (!cap || !canvasEl) return native;
+    var h = canvasEl.clientHeight || canvasEl.height || cap;
+    return Math.min(native, cap / h);
+  }
+  function update() { if (module) module.devicePixelRatio = ratio(); }
+  window.addEventListener('resize', update);
+  document.addEventListener('fullscreenchange', update);
+  document.addEventListener('webkitfullscreenchange', update);
+  // WebAudio keeps every decoded clip as float32 PCM at the context's rate (usually 48 kHz). The low-spec
+  // content's sound effects are mono at this rate (build/lowspec/content_settings.json), so a context at the
+  // same rate stores them without upsampling (?audiorate=native to skip).
+  var ar = q.get('audiorate'), rate = ar === 'native' ? 0 : (parseInt(ar, 10) || 32000);
+  var AC = window.AudioContext || window.webkitAudioContext;
+  if (rate && AC) {
+    var LowRateAudioContext = function (options) {
+      var o = Object.assign({}, options || {});
+      if (!o.sampleRate) o.sampleRate = rate;
+      try { return new AC(o); } catch (e) { return new AC(options); }
+    };
+    LowRateAudioContext.prototype = AC.prototype;
+    window.AudioContext = LowRateAudioContext;
+    if (window.webkitAudioContext) window.webkitAudioContext = LowRateAudioContext;
+  }
+  // Unity's loader keeps a full JS copy of every downloaded file (response.parsedBody) until the request is
+  // released, although with streaming downloads the data has already gone into the wasm heap chunk by chunk
+  // and only its length is used. Drop the copy as soon as the response arrives, so scene loads do not leave
+  // hundreds of MB of bundle copies in the tab until the next GC. The browser cache (IndexedDB / Cache API)
+  // stores its own clone of the response and is unaffected. ?slim=0 keeps the copies.
+  var slim = q.get('slim') !== '0';
+  // Memory fallback: while the wasm heap plus the JS heap is above ?cachelimit= MB (default 1500;
+  // ?cachelimit=0 turns it off), bundles bypass the browser cache and stream straight from the server
+  // without any JS copy. Caching resumes once memory is 150 MB below the limit.
+  var cl = q.get('cachelimit'), cacheLimit = cl === null ? 1500 : (parseInt(cl, 10) || 0);
+  var cachePaused = false;
+  function memMB(M) {
+    var heap = M.HEAPU8 ? M.HEAPU8.length : 0;
+    var js = performance.memory ? performance.memory.usedJSHeapSize : 0;
+    return (heap + js) / 1048576;
+  }
+  function useCache(M) {
+    if (!cacheLimit) return true;
+    var mb = memMB(M);
+    if (!cachePaused && mb > cacheLimit) {
+      cachePaused = true;
+      console.log('[LowSpec] browser cache paused, loading bundles from the server (' + Math.round(mb) + ' MB)');
+    } else if (cachePaused && mb < cacheLimit - 150) {
+      cachePaused = false;
+      console.log('[LowSpec] browser cache resumed (' + Math.round(mb) + ' MB)');
+    }
+    return !cachePaused;
+  }
+  // Streams the body to Unity in chunks (as Unity's own streaming download does) without assembling it.
+  function directFetch(url, init) {
+    return fetch(url, { method: init.method, headers: init.headers, body: init.body, signal: init.signal, mode: init.mode })
+      .then(function (resp) {
+        var len = resp.headers.get('Content-Length');
+        if (!resp.body || len === null) {
+          return M0.fetchWithProgress(url, init);   // Unity needs a length for streaming; use its own path
+        }
+        var total = parseInt(len, 10), loaded = 0, reader = resp.body.getReader();
+        var progress = init.onProgress || function () {};
+        function pump() {
+          return reader.read().then(function (part) {
+            if (part.done) {
+              progress({ type: 'load', response: resp, total: loaded, loaded: loaded, lengthComputable: true, chunk: null });
+              resp.parsedBody = { length: loaded };
+              return resp;
+            }
+            loaded += part.value.length;
+            progress({ type: 'progress', response: resp, total: Math.max(total, loaded), loaded: loaded, lengthComputable: true, chunk: part.value });
+            return pump();
+          });
+        }
+        return pump();
+      });
+  }
+  var M0 = null;
+  function slimCachedFetch(M) {
+    var orig = M && M.cachedFetch;
+    if (!orig || orig.__slim) return;
+    M0 = M;
+    var wrapped = function (url, init) {
+      var streaming = init && init.enableStreamingDownload && init.onProgress;
+      if (streaming && /\.bundle(\?|$)/.test(url) && !useCache(M)) return directFetch(url, init);
+      return orig.apply(this, arguments).then(function (r) {
+        if (slim && streaming && r && r.parsedBody && r.parsedBody.length > 65536) {
+          r.parsedBody = { length: r.parsedBody.length };
+        }
+        return r;
+      });
+    };
+    wrapped.__slim = true;
+    M.cachedFetch = wrapped;
+  }
+  window.__silksongLowSpec = {
+    renderCap: cap,
+    // WebGLLowSpec03's quality controller moves the cap when the GPU is the bottleneck (lines, 0 = native).
+    setCap: function (c) { cap = c > 0 ? c : 0; update(); },
+    currentCap: function () { return cap; },
+    audioRate: rate,
+    slim: slim,
+    cacheLimit: cacheLimit,
+    cachePaused: function () { return cachePaused; },
+    config: function (config, canvas) {
+      canvasEl = canvas; config.devicePixelRatio = ratio();
+      // Runs before main(), with the Module object, before the first bundle request.
+      config.preRun = (config.preRun || []).concat([slimCachedFetch]);
+      // Layout changes that are not window resizes (page CSS, side panels) resize the canvas too.
+      if (window.ResizeObserver) new ResizeObserver(update).observe(canvas);
+      return config;
+    },
+    ready: function (instance) { module = instance && instance.Module; update(); }
+  };
+})();
+</script>
+    <meta charset="utf-8">
+    <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+    <title>Unity Web Player | Silksong Research Build</title>
+    <link rel="shortcut icon" href="TemplateData/favicon.ico">
+    <link rel="stylesheet" href="TemplateData/style.css">
+  </head>
+  <body>
+    <div id="unity-container" class="unity-desktop">
+      <canvas id="unity-canvas" width=960 height=600 tabindex="-1"></canvas>
+      <div id="unity-loading-bar">
+        <div id="unity-logo"></div>
+        <div id="unity-progress-bar-empty">
+          <div id="unity-progress-bar-full"></div>
+        </div>
+      </div>
+      <div id="unity-warning"> </div>
+      <div id="unity-footer">
+        <div id="unity-logo-title-footer"></div>
+        <div id="unity-fullscreen-button"></div>
+        <div id="unity-build-title">Silksong Research Build</div>
+      </div>
+    </div>
+    <script src="../cloud.js"></script>
+    <script src="../hud.js"></script>
+    <script>
+      var canvas = document.querySelector("#unity-canvas");
+
+      // Shows a temporary message banner/ribbon for a few seconds, or
+      // a permanent error message on top of the canvas if type=='error'.
+      // If type=='warning', a yellow highlight color is used.
+      // Modify or remove this function to customize the visually presented
+      // way that non-critical warnings and error messages are presented to the
+      // user.
+      function unityShowBanner(msg, type) {
+        var warningBanner = document.querySelector("#unity-warning");
+        function updateBannerVisibility() {
+          warningBanner.style.display = warningBanner.children.length ? 'block' : 'none';
+        }
+        var div = document.createElement('div');
+        div.innerHTML = msg;
+        warningBanner.appendChild(div);
+        if (type == 'error') div.style = 'background: red; padding: 10px;';
+        else {
+          if (type == 'warning') div.style = 'background: yellow; padding: 10px;';
+          setTimeout(function() {
+            warningBanner.removeChild(div);
+            updateBannerVisibility();
+          }, 5000);
+        }
+        updateBannerVisibility();
+      }
+
+      var buildUrl = "Build";
+      var loaderUrl = buildUrl + "/Build_03.loader.js";
+      var config = {
+        arguments: [],
+        dataUrl: buildUrl + "/Build_03.data",
+        frameworkUrl: buildUrl + "/Build_03.framework.js",
+        codeUrl: buildUrl + "/Build_03.wasm",
+        streamingAssetsUrl: "StreamingAssets",
+        companyName: "Local Research Build",
+        productName: "Silksong Research Build",
+        productVersion: "1.0.30000",
+        showBanner: unityShowBanner,
+      };
+
+      // By default, Unity keeps WebGL canvas render target size matched with
+      // the DOM size of the canvas element (scaled by window.devicePixelRatio)
+      // Set this to false if you want to decouple this synchronization from
+      // happening inside the engine, and you would instead like to size up
+      // the canvas DOM size and WebGL render target sizes yourself.
+      // config.matchWebGLToCanvasSize = false;
+
+      // If you would like all file writes inside Unity Application.persistentDataPath
+      // directory to automatically persist so that the contents are remembered when
+      // the user revisits the site the next time, uncomment the following line:
+      // config.autoSyncPersistentDataPath = true;
+      // This autosyncing is currently not the default behavior to avoid regressing
+      // existing user projects that might rely on the earlier manual
+      // JS_FileSystem_Sync() behavior, but in future Unity version, this will be
+      // expected to change.
+
+      if (/iPhone|iPad|iPod|Android/i.test(navigator.userAgent)) {
+        // Mobile device style: fill the whole browser client area with the game canvas:
+
+        var meta = document.createElement('meta');
+        meta.name = 'viewport';
+        meta.content = 'width=device-width, height=device-height, initial-scale=1.0, user-scalable=no, shrink-to-fit=yes';
+        document.getElementsByTagName('head')[0].appendChild(meta);
+        document.querySelector("#unity-container").className = "unity-mobile";
+        canvas.className = "unity-mobile";
+
+        // To lower canvas resolution on mobile devices to gain some
+        // performance, uncomment the following line:
+        // config.devicePixelRatio = 1;
+
+
+      } else {
+        // Desktop style: Render the game canvas in a window that can be maximized to fullscreen:
+        canvas.style.width = "960px";
+        canvas.style.height = "600px";
+      }
+
+      document.querySelector("#unity-loading-bar").style.display = "block";
+
+      var script = document.createElement("script");
+      script.src = loaderUrl;
+      script.onload = () => {
+        createUnityInstance(canvas, window.__silksongLowSpec.config(config, canvas), (progress) => {
+          document.querySelector("#unity-progress-bar-full").style.width = 100 * progress + "%";
+              }).then((unityInstance) => { window.__silksongLowSpec.ready(unityInstance);
+                document.querySelector("#unity-loading-bar").style.display = "none";
+                document.querySelector("#unity-fullscreen-button").onclick = () => {
+                  unityInstance.SetFullscreen(1);
+                };
+
+              }).catch((message) => {
+                alert(message);
+              });
+            };
+
+      // Cloud saves are merged into IndexedDB before the game reads it (../cloud.js).
+      (window.hksCloudReady || Promise.resolve()).then(() => document.body.appendChild(script));
+
+    </script>
+    <script src="../switcher.js" defer></script>
+  </body>
+</html>

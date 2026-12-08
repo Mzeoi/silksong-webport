@@ -8,5 +8,10 @@
     "folder": "Build_02",
     "name": "Build 02",
     "description": "Lightweight build that stays stable under 2 GB of memory in a single tab. Recommended for low-end devices, laptops and older hardware."
+  },
+  {
+    "folder": "Build_03",
+    "name": "Build 03",
+    "description": "Build 02 with lighter main-thread work: capped at 60 fps, fewer off-screen effects, and a lower render resolution when the GPU falls behind. Same 2 GB memory budget; for the weakest devices."
   }
 ]

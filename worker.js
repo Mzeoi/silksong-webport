@@ -273,7 +273,9 @@ export default {
       ? path.replace(/^Build_01\/bundles/, "WebGLBundles")
       : path.startsWith("Build_02/bundles")
         ? path.replace(/^Build_02\/bundles/, "WebGLBundles_LowSpec")
-        : path;
+        : path.startsWith("Build_03/bundles")
+          ? path.replace(/^Build_03\/bundles/, "WebGLBundles_LowSpec")
+          : path;
 
     if (path === "" || path === "index.html") {
       const response = await homePage();
