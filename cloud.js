@@ -227,12 +227,12 @@
       });
       return (n ? writeLocal(changed) : Promise.resolve()).then(function () {
         merged = true;
-        if (ahead) return n;
+        if (ahead) return { n: n, ahead: true };
         return readLocal().then(function (all) {
           var mineOnly = {};
           Object.keys(all).forEach(function (k) { if (mine(k)) mineOnly[k] = all[k]; });
           lastSig = signature(mineOnly);
-          return n;
+          return { n: n, ahead: false };
         });
       });
     });
@@ -249,12 +249,32 @@
     });
   }
 
+  // Settles when the upload in progress (if any) has finished.
+  var inflight = Promise.resolve();
+
+  // Uploads now and settles when the cloud has this page's saves (or the upload failed). The build
+  // switcher waits for it before it leaves the page.
+  window.hksCloudFlush = function () {
+    clearTimeout(timer);
+    timer = null;
+    return inflight.then(function () { return push(); }).then(function () { return inflight; });
+  };
+
   function push(beacon) {
+    // An upload is running: it is still the one to wait for; the change goes out right after it.
+    if (pushing) { again = true; return inflight; }
+    inflight = pushImpl(beacon);
+    return inflight;
+  }
+
+  function pushImpl(beacon) {
     // Before the start-up pull has finished, a page whose game is not running has nothing new to upload.
     if (!user || (!merged && !late)) return Promise.resolve();
     if (pushing) { again = true; return Promise.resolve(); }
     pushing = true;
     again = false;
+    clearTimeout(timer);
+    timer = null;
     lastPushAt = Date.now();
     var newer = [];
     return readLocal().then(function (all) {
@@ -427,8 +447,11 @@
     render();
     if (!user || !isBuild) return;
     status("Syncing…");
-    return pull().then(function (n) {
-      status(n ? "Loaded " + n + " file(s) from cloud" : "Cloud saves up to date");
+    return pull().then(function (r) {
+      // Saves here newer than the cloud's (played on this build last, or an upload that never finished):
+      // upload them now rather than waiting for the game's next save.
+      if (r.ahead) { status("This device has newer saves, uploading…"); schedule(); return; }
+      status(r.n ? "Loaded " + r.n + " file(s) from cloud" : "Cloud saves up to date");
     });
   }).catch(function (e) {
     if (user) status("Cloud sync failed");

@@ -46,8 +46,25 @@
     set(HIDDEN, visible ? null : "1");
   }
 
+  // Leaving the page cancels a cloud upload still in flight (saves are too large to send on unload), and
+  // the next build would read the older cloud copy: finish the upload first (../cloud.js), 20 s at most.
+  var leaving = false;
+  function leave(url, el) {
+    if (leaving) return;
+    leaving = true;
+    if (!window.hksCloudFlush) { location.href = url; return; }
+    el.textContent = "Saving…";
+    var go = function () { location.href = url; };
+    Promise.race([window.hksCloudFlush(), new Promise(function (r) { setTimeout(r, 20000); })]).then(go, go);
+  }
+
   var home = item("a", "Home");
   home.href = new URL("?home", root).href;
+  home.addEventListener("click", function (e) {
+    if (!window.hksCloudFlush || e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
+    e.preventDefault();
+    leave(home.href, home);
+  });
 
   fetch(new URL("builds.json", root), { cache: "no-cache" })
     .then(function (r) { return r.json(); })
@@ -58,7 +75,7 @@
           if (b.folder === current) return;
           if (!confirm("Switch to " + (b.name || b.folder) + "? The game will reload; unsaved progress is lost.")) return;
           set(KEY, b.folder);
-          location.href = new URL(b.folder + "/", root).href;
+          leave(new URL(b.folder + "/", root).href, el);
         });
         if (b.folder === current) el.className = "on";
       });
