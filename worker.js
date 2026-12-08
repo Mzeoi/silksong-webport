@@ -170,6 +170,33 @@ async function ghWrite(env, path, content, message) {
   throw new Error("GitHub write conflict");
 }
 
+// Writes the file only if its blob sha is still expectedSha ("none" = the file must not exist yet).
+// Returns the new blob sha, or null when the file changed meanwhile (GitHub answers 409, or 422 when a
+// sha was expected but the file is gone, or none given but it exists).
+async function ghWriteIf(env, path, content, message, expectedSha) {
+  const branch = env.SAVE_BRANCH || "main";
+  const r = await fetch(ghUrl(env, path), {
+    method: "PUT",
+    headers: { ...ghHeaders(env, "application/vnd.github+json"), "Content-Type": "application/json" },
+    body: '{"message":' + JSON.stringify(message) + ',"branch":' + JSON.stringify(branch) +
+      (expectedSha !== "none" ? ',"sha":' + JSON.stringify(expectedSha) : "") + ',"content":"' + content + '"}',
+  });
+  if (r.status === 409 || r.status === 422) {
+    console.log("GitHub conditional write refused", r.status, "expected:", expectedSha);
+    return null;
+  }
+  if (!r.ok) throw new Error("GitHub write " + r.status + " " + (await r.text()).slice(0, 300));
+  const out = await r.json();   // small: commit and file metadata
+  return (out.content && out.content.sha) || "";
+}
+// A blob's raw bytes by sha: unlike the file path, always the version the sha names.
+async function ghBlob(env, sha) {
+  const r = await fetch(`https://api.github.com/repos/${env.SAVE_REPO}/git/blobs/${sha}`,
+    { headers: ghHeaders(env, "application/vnd.github.raw+json") });
+  if (!r.ok) throw new Error("GitHub blob " + r.status);
+  return r;
+}
+
 let authCache = null, authTime = 0;
 async function loadAuth(env) {
   if (!(env.GITHUB_TOKEN || env.GH_SECRET) || !env.SAVE_REPO) return null;
@@ -239,18 +266,35 @@ async function handleApi(request, env, path) {
 
   const key = "saves/" + user + ".json";
   if (path === "api/saves" && request.method === "GET") {
-    let r;
-    try { r = await ghFetch(env, key); } catch (e) { return json({ error: "Cloud storage unavailable: " + e.message }, 502); }
-    if (!r) return json({ files: {} });
+    // The sha first, then the blob it names: the client gets a version and exactly its contents, and
+    // uploads against that sha (X-Save-Sha) so a newer upload from another device is not overwritten.
+    let sha, r;
+    try {
+      sha = await ghSha(env, key);
+      if (!sha) return json({ files: {} }, 200, { "X-Save-Sha": "none" });
+      r = await ghBlob(env, sha);
+    } catch (e) { return json({ error: "Cloud storage unavailable: " + e.message }, 502); }
     // Streamed through unread (no CPU spent on the save data).
-    return new Response(r.body, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } });
+    return new Response(r.body, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Save-Sha": sha } });
   }
   if (path === "api/saves" && request.method === "PUT") {
     // Body: the save JSON, base64-encoded by cloud.js (GitHub's contents API takes base64).
     const content = await request.text();
     if (content.length > MAX_SAVE_BYTES) return json({ error: "Too large" }, 413);
     if (!content || !/^[A-Za-z0-9+/]/.test(content)) return json({ error: "Bad request" }, 400);
-    try { await ghWrite(env, key, content, "Save " + new Date().toISOString()); }
+    const message = "Save " + new Date().toISOString();
+    // X-Base-Sha: the version the upload was made from (cloud.js). "unknown" never matches, so the client
+    // merges first. Without the header (older cloud.js) the file is replaced as before.
+    const baseSha = request.headers.get("X-Base-Sha");
+    if (baseSha) {
+      if (!/^([0-9a-f]{40}|none)$/.test(baseSha)) return json({ error: "Save changed on another device" }, 409);
+      let sha;
+      try { sha = await ghWriteIf(env, key, content, message, baseSha); }
+      catch (e) { return json({ error: "Cloud storage unavailable: " + e.message }, 502); }
+      if (sha === null) return json({ error: "Save changed on another device" }, 409);
+      return json({ ok: true, sha }, 200, { "X-Save-Sha": sha });
+    }
+    try { await ghWrite(env, key, content, message); }
     catch (e) { return json({ error: "Cloud storage unavailable: " + e.message }, 502); }
     return json({ ok: true });
   }
