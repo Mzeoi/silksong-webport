@@ -5,10 +5,13 @@
 // value = {timestamp, mode, contents}). Unity copies that database into memory when it starts and
 // writes the memory copy back over it every few seconds, so cloud saves can only be merged in before
 // Unity starts: the build pages wait for window.hksCloudReady before they load the game.
-//   pull: cloud files that are missing locally or newer than the local copy are written to IndexedDB;
-//   push: the local set is uploaded a few seconds after the game writes a save file (IndexedDB writes
-//         are watched), at most every 15 s; also every 60 s if anything changed, and when the page is
-//         hidden.
+//   load: before the game starts, every save file that is newer in another build's folder (same site,
+//         same IndexedDB, works without login) or in the cloud (when logged in) is written into this
+//         build's folder. If this page then has files the cloud lacks, it uploads them at once.
+//   push: the game's IndexedDB writes are watched; the local set is uploaded half a second after each
+//         change (one upload at a time; slower past 300 uploads an hour), plus every 60 s if anything
+//         changed and when the page is hidden. A file the game deletes is also deleted from the other
+//         builds' folders.
 // Conflicts: every upload names the cloud version it is based on (its blob sha). If another device
 // uploaded since, the Worker refuses it (409); this page then reads the cloud copy, merges file by file
 // (the newer timestamp wins; a file deleted here stays deleted unless the cloud copy is newer than what
@@ -17,8 +20,8 @@
 //
 // Unity keeps the saves in /idbfs/<md5 of the page URL up to its last "/">, so every build URL (and
 // every domain) has its own folder. The cloud copy stores paths as /idbfs/*/..., and each page maps
-// "*" to its own folder: all builds and addresses share one set of saves. Only build pages sync; the
-// home page only logs in.
+// "*" (and the other builds' folders) to its own folder: all builds and addresses share one set of
+// saves. Only build pages sync; the home page only logs in.
 (function () {
   var DB = "/idbfs", STORE = "FILE_DATA", DB_VERSION = 21;
   var isBuild = !!document.getElementById("unity-canvas");
@@ -27,7 +30,11 @@
   // unknown) and its files. seen: the timestamp of each file this page's own IndexedDB held at the last
   // sync (cloud paths), to tell a file deleted here from one another device added.
   var baseSha = null, known = null, seen = null;
-  var DEBOUNCE_MS = 3000, MIN_GAP_MS = 15000, timer = null, lastPushAt = 0, selfWrite = false;
+  // A change is uploaded BATCH_MS after the game's last write (one IDBFS sync writes several files).
+  // Each upload is a commit: past HOURLY_CAP uploads in an hour (GitHub allows ~500 commits an hour per
+  // token), uploads wait SLOW_MS apart.
+  var BATCH_MS = 500, HOURLY_CAP = 300, SLOW_MS = 60000;
+  var timer = null, pushTimes = [], selfWrite = false;
   // merged: this page holds the cloud saves, so its local set may replace them. late: the game started
   // before the pull finished; Unity will overwrite IndexedDB, so this page neither merges nor pushes.
   var merged = false, late = false;
@@ -113,6 +120,20 @@
     });
   }
 
+  function deleteLocal(keys) {
+    if (!keys.length) return Promise.resolve();
+    return openDb().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction(STORE, "readwrite"), store = tx.objectStore(STORE);
+        selfWrite = true;
+        try { keys.forEach(function (k) { store.delete(k); }); }
+        finally { selfWrite = false; }
+        tx.oncomplete = function () { db.close(); resolve(); };
+        tx.onerror = function () { db.close(); reject(tx.error); };
+      });
+    });
+  }
+
   // ---------- encoding ----------
   // IndexedDB may hold file contents as any typed array, an ArrayBuffer or a plain array: always encode
   // the raw bytes (String.fromCharCode on Int8/Uint16/... values would leave the Latin-1 range btoa needs).
@@ -170,7 +191,7 @@
         var ck = toCloud(k);
         if (!files[ck] || raw[k].t > files[ck].t) files[ck] = raw[k];
       });
-      return { files: files, sha: data._sha || null };
+      return { files: files, sha: data._sha || null, updated: Number(data.updated) || 0 };
     });
   }
   function timesOf(files) {
@@ -197,42 +218,62 @@
     return { files: out, newer: newer };
   }
 
-  function pull() {
-    return Promise.all([getCloud(), readLocal()]).then(function (res) {
-      var cloud = {}, local = res[1], changed = {};
-      baseSha = res[0].sha;
-      known = res[0].files;
-      Object.keys(res[0].files).forEach(function (ck) { cloud[toLocal(ck)] = res[0].files[ck]; });
-      // After the merge this page holds every cloud file, at the newer of the two timestamps.
-      seen = {};
-      Object.keys(local).forEach(function (k) { if (mine(k)) seen[toCloud(k)] = time(local[k].timestamp); });
-      Object.keys(known).forEach(function (ck) { seen[ck] = Math.max(seen[ck] || 0, known[ck].t); });
-      Object.keys(cloud).forEach(function (k) {
-        var f = cloud[k];
-        if (local[k] && time(local[k].timestamp) >= f.t) return;
-        var entry = { timestamp: new Date(f.t), mode: f.m };
-        if (f.d != null) entry.contents = fromB64(f.d);
+  // Before the game starts: brings in the newest copy of every save file from the other builds' folders
+  // in this browser (same site, same IndexedDB) and, when logged in, from the cloud. A file is replaced
+  // only by a newer one. Resolves {n: files written, from: {build, cloud}, ahead: this page has saves the
+  // cloud lacks, cloudError}.
+  function pull(withCloud) {
+    var cloudError = null;
+    var cloudP = withCloud ? getCloud().catch(function (e) { cloudError = e; return null; }) : Promise.resolve(null);
+    return Promise.all([cloudP, readLocal()]).then(function (res) {
+      var cl = res[0], local = res[1], best = {}, changed = {}, from = { build: 0, cloud: 0 };
+      if (cl) { baseSha = cl.sha; known = cl.files; }
+      // Other builds' folders: a file the cloud does not have and that is older than the cloud's last
+      // update was deleted elsewhere (any build that loaded after it was written would have uploaded it).
+      Object.keys(local).forEach(function (k) {
+        if (mine(k) || !FOLDER.test(k)) return;
+        var ck = toCloud(k), f = local[k], t = time(f.timestamp);
+        if (cl && !cl.files[ck] && ck !== "/idbfs/*" && t <= cl.updated) return;
+        if (!best[ck] || t > best[ck].t) best[ck] = { t: t, m: f.mode, contents: f.contents, from: "build" };
+      });
+      if (cl) Object.keys(cl.files).forEach(function (ck) {
+        var f = cl.files[ck];
+        if (!best[ck] || f.t > best[ck].t) best[ck] = { t: f.t, m: f.m, d: f.d, from: "cloud" };
+      });
+      Object.keys(best).forEach(function (ck) {
+        var k = toLocal(ck), b = best[ck];
+        if (local[k] && time(local[k].timestamp) >= b.t) return;
+        var entry = { timestamp: new Date(b.t), mode: b.m };
+        if (b.contents) entry.contents = b.contents;
+        else if (b.d != null) entry.contents = fromB64(b.d);
         changed[k] = entry;
+        from[b.from]++;
       });
       var n = Object.keys(changed).length;
       // Too late to merge: the running game will not see these files. Forget the version so that every
       // upload from this page merges with the cloud copy instead of replacing it.
-      if (late) { baseSha = null; known = null; seen = null; throw new Error("cloud saves arrived after the game started; reload to load them"); }
-      // When nothing here is newer than the cloud, the merged set is what the cloud holds: remember its
-      // signature so that it is not uploaded again unchanged.
-      var ahead = Object.keys(local).some(function (k) {
-        if (!mine(k)) return false;
+      if (late) { baseSha = null; known = null; seen = null; throw new Error("saves arrived after the game started; reload to load them"); }
+      // This page's set after the merge: what it has "seen" (to tell its deletions from new files), and
+      // whether the cloud lacks any of it.
+      var after = {};
+      Object.keys(local).forEach(function (k) { if (mine(k)) after[k] = local[k]; });
+      Object.keys(changed).forEach(function (k) { after[k] = changed[k]; });
+      seen = {};
+      Object.keys(after).forEach(function (k) { seen[toCloud(k)] = time(after[k].timestamp); });
+      var ahead = !known || Object.keys(after).some(function (k) {
         var c = known[toCloud(k)];
-        return !c || time(local[k].timestamp) > c.t;
+        return !c || time(after[k].timestamp) > c.t;
       });
       return (n ? writeLocal(changed) : Promise.resolve()).then(function () {
         merged = true;
-        if (ahead) return { n: n, ahead: true };
+        var r = { n: n, from: from, ahead: ahead && !!withCloud, cloudError: cloudError };
+        // Nothing here the cloud lacks: remember the signature so the same set is not uploaded again.
+        if (ahead || !cl) return r;
         return readLocal().then(function (all) {
           var mineOnly = {};
           Object.keys(all).forEach(function (k) { if (mine(k)) mineOnly[k] = all[k]; });
           lastSig = signature(mineOnly);
-          return { n: n, ahead: false };
+          return r;
         });
       });
     });
@@ -275,12 +316,22 @@
     again = false;
     clearTimeout(timer);
     timer = null;
-    lastPushAt = Date.now();
+    pushTimes.push(Date.now());
     var newer = [];
     return readLocal().then(function (all) {
       var local = {};
       Object.keys(all).forEach(function (k) { if (mine(k)) local[k] = all[k]; });
       if (!local[HOME]) return;   // the game has not created its folder yet: nothing to upload
+      // Files the game deleted here: delete them from the other builds' folders too (unless newer
+      // there), or the next build to load would bring them back.
+      if (seen) {
+        var stale = Object.keys(all).filter(function (k) {
+          if (mine(k) || !FOLDER.test(k)) return false;
+          var ck = toCloud(k);
+          return ck !== "/idbfs/*" && seen[ck] != null && !local[toLocal(ck)] && time(all[k].timestamp) <= seen[ck];
+        });
+        if (stale.length) deleteLocal(stale).catch(function (e) { console.warn("[cloud]", e); });
+      }
       var sig = signature(local);
       if (sig === lastSig) return;
       var files = {};
@@ -333,12 +384,14 @@
     });
   }
 
-  // Upload a few seconds after the last change, and no sooner than MIN_GAP_MS after the last upload
-  // (each upload is a commit; GitHub limits how many a token may make).
+  // Upload right after a change (one upload at a time; a change during an upload goes out right after).
   function schedule() {
     if (!user) return;
     clearTimeout(timer);
-    var wait = Math.max(DEBOUNCE_MS, lastPushAt + MIN_GAP_MS - Date.now());
+    var now = Date.now();
+    pushTimes = pushTimes.filter(function (t) { return now - t < 3600000; });
+    var wait = BATCH_MS;
+    if (pushTimes.length >= HOURLY_CAP) wait = Math.max(wait, pushTimes[pushTimes.length - 1] + SLOW_MS - now);
     timer = setTimeout(function () { timer = null; push(); }, wait);
   }
 
@@ -440,18 +493,23 @@
   if (document.body) mount(); else document.addEventListener("DOMContentLoaded", mount);
 
   // ---------- start ----------
-  // Resolves when the game may start: cloud saves merged, or no login, or the server did not answer in time.
+  // Resolves when the game may start: saves merged (other builds' folders, and the cloud when logged
+  // in), or the server did not answer in time.
   var ready = api("me").then(function (data) {
     box.hidden = false;                       // the API exists (Worker); a plain file server has none
     user = data.user;
     render();
-    if (!user || !isBuild) return;
-    status("Syncing…");
-    return pull().then(function (r) {
-      // Saves here newer than the cloud's (played on this build last, or an upload that never finished):
-      // upload them now rather than waiting for the game's next save.
-      if (r.ahead) { status("This device has newer saves, uploading…"); schedule(); return; }
-      status(r.n ? "Loaded " + r.n + " file(s) from cloud" : "Cloud saves up to date");
+  }, function (e) { console.warn("[cloud]", e); }).then(function () {
+    if (!isBuild) return;
+    if (user) status("Syncing…");
+    return pull(!!user).then(function (r) {
+      var parts = [];
+      if (r.from.cloud) parts.push(r.from.cloud + " from cloud");
+      if (r.from.build) parts.push(r.from.build + " from another build");
+      if (r.cloudError) { status("Cloud sync failed" + (parts.length ? " · loaded " + parts.join(", ") : "")); console.warn("[cloud]", r.cloudError); }
+      else if (r.ahead) { status("Uploading this device's newer saves…"); schedule(); }
+      else if (parts.length) status("Loaded " + parts.join(", "));
+      else if (user) status("Cloud saves up to date");
     });
   }).catch(function (e) {
     if (user) status("Cloud sync failed");
