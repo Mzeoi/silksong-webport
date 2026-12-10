@@ -1,7 +1,11 @@
 const REPO = "Mzeoi/silksong-webport";
 const BRANCH = "main";
-const RAW = `https://raw.githubusercontent.com/${REPO}/${BRANCH}/`;
-const API = `https://api.github.com/repos/${REPO}/contents/`;
+const REPO_API = `https://api.github.com/repos/${REPO}`;
+// Edge cache (caches.default, per Cloudflare data center) for files read from the repository.
+// Bundles are content-addressed (<hash>_assets_all_<hash>.bundle): cached by path, they survive pushes.
+// Every other file is cached under the commit it was read at, so a push shows up within SHA_TTL_MS.
+const EDGE_TTL = 30 * 24 * 3600;
+const SHA_TTL_MS = 60 * 1000;
 
 const MIME = {
   html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8",
@@ -37,14 +41,42 @@ function contentType(path) {
   const ext = p.includes(".") ? p.split(".").pop().toLowerCase() : "";
   return MIME[ext] || "application/octet-stream";
 }
-async function githubContents(path) {
-  return fetch(API + encodePath(path) + "?ref=" + BRANCH, {
-    headers: { "User-Agent": "cloudflare-worker", "Accept": "application/vnd.github.v3+json" },
-    cf: { cacheTtl: 60, cacheEverything: true }
-  });
+// The repository is private: everything is read through the GitHub API with the Worker's token
+// (GH_SECRET / GITHUB_TOKEN needs "Contents: read" on REPO as well as on SAVE_REPO).
+let shaMemo = { sha: null, time: 0 };
+async function mainSha(env) {
+  if (shaMemo.sha && Date.now() - shaMemo.time < SHA_TTL_MS) return shaMemo.sha;
+  try {
+    const r = await fetch(`${REPO_API}/commits/${BRANCH}`, { headers: ghHeaders(env, "application/vnd.github.sha") });
+    const sha = r.ok ? (await r.text()).trim() : "";
+    if (/^[0-9a-f]{40}$/.test(sha)) { shaMemo = { sha, time: Date.now() }; return sha; }
+  } catch (e) {}
+  return shaMemo.sha || BRANCH;
 }
-async function directoryListing(path) {
-  const response = await githubContents(path);
+function githubContents(env, ref, path, accept) {
+  return fetch(`${REPO_API}/contents/${encodePath(path)}?ref=${encodeURIComponent(ref)}`, { headers: ghHeaders(env, accept) });
+}
+// A repository file as { response, hit }: from the edge cache, or read at the current commit and stored.
+async function repoFile(env, ctx, origin, path) {
+  const sha = await mainSha(env);
+  const version = path.endsWith(".bundle") ? "b" : sha;
+  const key = new Request(`${origin}/__edge/${version}/${encodePath(path)}`);
+  const cache = caches.default;
+  const cached = await cache.match(key);
+  if (cached) return { response: cached, hit: true };
+  const upstream = await githubContents(env, sha, path, "application/vnd.github.raw");
+  if (!upstream.ok) return { response: upstream, hit: false };
+  const headers = new Headers({ "Cache-Control": "public, max-age=" + EDGE_TTL });
+  for (const name of ["ETag", "Last-Modified", "Content-Length"]) {
+    const value = upstream.headers.get(name);
+    if (value && !(name === "Content-Length" && upstream.headers.get("Content-Encoding"))) headers.set(name, value);
+  }
+  const response = new Response(upstream.body, { status: 200, headers });
+  ctx.waitUntil(cache.put(key, response.clone()).catch(() => {}));
+  return { response, hit: false };
+}
+async function directoryListing(env, path) {
+  const response = await githubContents(env, await mainSha(env), path, "application/vnd.github+json");
   if (!response.ok) return null;
   const data = await response.json();
   if (!Array.isArray(data)) return null;
@@ -60,19 +92,21 @@ async function directoryListing(path) {
   });
 }
 // The home page is home.html from the repository: it reads builds.json itself.
-async function homePage() {
-  const resp = await fetch(RAW + "home.html", { cf: { cacheTtl: 60, cacheEverything: true } });
+async function homePage(env, ctx, origin) {
+  const { response: resp, hit } = await repoFile(env, ctx, origin, "home.html");
   if (!resp.ok) return new Response("Unable to load home.html", { status: 502 });
-  return new Response(resp.body, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" } });
+  return new Response(resp.body, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache", "X-Edge-Cache": hit ? "hit" : "miss" } });
 }
 
 // Response headers for content proxied from raw.githubusercontent.com. The upstream headers are not
 // copied: GitHub sends "Content-Security-Policy: default-src 'none'; sandbox" (and X-Frame-Options:
 // deny), which would stop the build pages from running the Unity loader at all.
-function proxyHeaders(upstream, type) {
+function proxyHeaders(upstream, type, path, hit) {
   const headers = new Headers();
   headers.set("Content-Type", type);
-  headers.set("Cache-Control", "no-cache");
+  // Bundles never change under the same name; everything else is revalidated (ETag) on each load.
+  headers.set("Cache-Control", path.endsWith(".bundle") ? "public, max-age=" + EDGE_TTL + ", immutable" : "no-cache");
+  headers.set("X-Edge-Cache", hit ? "hit" : "miss");
   headers.set("Access-Control-Allow-Origin", "*");
   for (const name of ["ETag", "Last-Modified"]) {
     const value = upstream.headers.get(name);
@@ -302,7 +336,7 @@ async function handleApi(request, env, path) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/api/")) return handleApi(request, env, url.pathname.slice(1));
     if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method Not Allowed", {status:405,headers:{Allow:"GET, HEAD"}});
@@ -322,32 +356,32 @@ export default {
           : path;
 
     if (path === "" || path === "index.html") {
-      const response = await homePage();
+      const response = await homePage(env, ctx, url.origin);
       return request.method === "HEAD" ? new Response(null,{status:response.status,headers:response.headers}) : response;
     }
 
     // Directory URL: serve its index.html just like Python SimpleHTTPRequestHandler.
     if (isDir) {
       const indexPath = githubPath ? githubPath + "/index.html" : "index.html";
-      const indexResp = await fetch(RAW + encodePath(indexPath), { cf: { cacheTtl: 60, cacheEverything: true } });
+      const { response: indexResp, hit } = await repoFile(env, ctx, url.origin, indexPath);
       if (indexResp.ok) {
-        const headers = proxyHeaders(indexResp, "text/html; charset=utf-8");
+        const headers = proxyHeaders(indexResp, "text/html; charset=utf-8", indexPath, hit);
         return new Response(request.method === "HEAD" ? null : indexResp.body,{status:200,headers});
       }
-      const listing = await directoryListing(githubPath);
+      const listing = await directoryListing(env, githubPath);
       if (listing) return request.method === "HEAD" ? new Response(null,{status:listing.status,headers:listing.headers}) : listing;
       return new Response("Not found: " + path,{status:404});
     }
 
     // Serve file bodies as streams; large WebGL assets are not buffered into Worker memory.
-    const upstream = await fetch(RAW + encodePath(githubPath), { cf: { cacheTtl: 60, cacheEverything: true } });
+    const { response: upstream, hit } = await repoFile(env, ctx, url.origin, githubPath);
     if (upstream.ok) {
-      const headers = proxyHeaders(upstream, contentType(path));
+      const headers = proxyHeaders(upstream, contentType(path), githubPath, hit);
       if (path.endsWith(".gz")) headers.set("Content-Encoding","gzip");
       else if (path.endsWith(".br")) headers.set("Content-Encoding","br");
       return new Response(request.method === "HEAD" ? null : upstream.body,{status:upstream.status,headers});
     }
-    const listing = await directoryListing(path);
+    const listing = await directoryListing(env, path);
     if (listing) return Response.redirect(url.origin + "/" + encodePath(path) + "/",302);
     return new Response("Not found: " + path,{status:404});
   }
