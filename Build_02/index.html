@@ -103,6 +103,9 @@
   }
   window.__silksongLowSpec = {
     renderCap: cap,
+    // WebGLLowSpec03's quality controller moves the cap when the GPU is the bottleneck (lines, 0 = native).
+    setCap: function (c) { cap = c > 0 ? c : 0; update(); },
+    currentCap: function () { return cap; },
     audioRate: rate,
     slim: slim,
     cacheLimit: cacheLimit,
@@ -172,12 +175,12 @@
       }
 
       var buildUrl = "Build";
-      var loaderUrl = buildUrl + "/Build_02.loader.js";
+      var loaderUrl = buildUrl + "/Build_03.loader.js";
       var config = {
         arguments: [],
-        dataUrl: buildUrl + "/Build_02.data",
-        frameworkUrl: buildUrl + "/Build_02.framework.js",
-        codeUrl: buildUrl + "/Build_02.wasm",
+        dataUrl: buildUrl + "/Build_03.data",
+        frameworkUrl: buildUrl + "/Build_03.framework.js",
+        codeUrl: buildUrl + "/Build_03.wasm",
         streamingAssetsUrl: "StreamingAssets",
         companyName: "Local Research Build",
         productName: "Silksong Research Build",
