@@ -118,6 +118,28 @@ function proxyHeaders(upstream, type, path, hit) {
   return headers;
 }
 
+// The bundle directory of each build: Build_xx/bundles is a relative symlink to it in the repository.
+const BUNDLE_DIRS = { Build_01: "WebGLBundles", Build_02: "WebGLBundles_LowSpec", Build_03: "WebGLBundles_LowSpec" };
+
+// ---- Offline mode (offline.js) ----
+// GET /api/offline-tree?build=Build_xx&part=build|bundles|root: the git tree (paths, sizes, blob shas) of
+// the build's folder, its bundle directory (recursive) or the repository root (top level only), at the
+// commit the site serves. The page downloads these files into a folder on the user's disk. GitHub's
+// JSON is streamed through unread (no Worker CPU). X-Repo-Dir names the directory the paths are in.
+async function offlineTree(env, url) {
+  const build = url.searchParams.get("build") || "", part = url.searchParams.get("part");
+  if (!/^Build_\d\d$/.test(build)) return json({ error: "Bad build" }, 400);
+  const dir = part === "build" ? build : part === "bundles" ? BUNDLE_DIRS[build] : part === "root" ? "" : null;
+  if (dir === null || dir === undefined) return json({ error: "Bad part" }, 400);
+  const sha = await mainSha(env);
+  const r = await fetch(`${REPO_API}/git/trees/${sha}${dir ? ":" + encodePath(dir) : ""}${dir ? "?recursive=1" : ""}`,
+    { headers: ghHeaders(env, "application/vnd.github+json") });
+  if (!r.ok) return json({ error: "GitHub " + r.status }, 502);
+  return new Response(r.body, { headers: {
+    "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store",
+    "X-Repo-Dir": dir, "X-Repo-Sha": sha } });
+}
+
 // ---- Login and cloud saves (private GitHub repository) ----
 // The repository SAVE_REPO (wrangler.toml) holds:
 //   auth.json            {"username", "salt", "iterations", "hash", "secret"}  PBKDF2-SHA256 of the password;
@@ -338,6 +360,7 @@ async function handleApi(request, env, path) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (url.pathname === "/api/offline-tree") return offlineTree(env, url);
     if (url.pathname.startsWith("/api/")) return handleApi(request, env, url.pathname.slice(1));
     if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method Not Allowed", {status:405,headers:{Allow:"GET, HEAD"}});
     let rawPath;
@@ -347,13 +370,8 @@ export default {
     const isDir = rawPath === "" || rawPath.endsWith("/");
 
     // Resolve the builds' bundle directories, which are relative symlinks in GitHub.
-    const githubPath = path.startsWith("Build_01/bundles")
-      ? path.replace(/^Build_01\/bundles/, "WebGLBundles")
-      : path.startsWith("Build_02/bundles")
-        ? path.replace(/^Build_02\/bundles/, "WebGLBundles_LowSpec")
-        : path.startsWith("Build_03/bundles")
-          ? path.replace(/^Build_03\/bundles/, "WebGLBundles_LowSpec")
-          : path;
+    const m = /^(Build_\d\d)\/bundles(\/|$)/.exec(path);
+    const githubPath = m && BUNDLE_DIRS[m[1]] ? BUNDLE_DIRS[m[1]] + path.slice(m[1].length + 8) : path;
 
     if (path === "" || path === "index.html") {
       const response = await homePage(env, ctx, url.origin);

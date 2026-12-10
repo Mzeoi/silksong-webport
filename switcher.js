@@ -75,7 +75,9 @@
           if (b.folder === current) return;
           if (!confirm("Switch to " + (b.name || b.folder) + "? The game will reload; unsaved progress is lost.")) return;
           set(KEY, b.folder);
-          leave(new URL(b.folder + "/", root).href, el);
+          // Offline mode (?offline, ../offline.js) carries over to the other build.
+          var off = new URLSearchParams(location.search).get("offline");
+          leave(new URL(b.folder + "/" + (off === null ? "" : off ? "?offline=" + encodeURIComponent(off) : "?offline"), root).href, el);
         });
         if (b.folder === current) el.className = "on";
       });

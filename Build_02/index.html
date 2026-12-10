@@ -145,6 +145,7 @@
       </div>
     </div>
     <script src="../cloud.js"></script>
+    <script src="../offline.js"></script>
     <script src="../hud.js"></script>
     <script>
       var canvas = document.querySelector("#unity-canvas");
@@ -226,6 +227,9 @@
       }
 
       document.querySelector("#unity-loading-bar").style.display = "block";
+
+      // ?offline: the files come from a folder on this computer (../offline.js).
+      if (window.hksOfflineConfig) config = window.hksOfflineConfig(config);
 
       var script = document.createElement("script");
       script.src = loaderUrl;
