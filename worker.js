@@ -94,7 +94,7 @@ async function directoryListing(env, path) {
 // The home page is home.html from the repository: it reads builds.json itself.
 async function homePage(env, ctx, origin) {
   const { response: resp, hit } = await repoFile(env, ctx, origin, "home.html");
-  if (!resp.ok) return new Response("Unable to load home.html", { status: 502 });
+  if (!resp.ok) return new Response("Unable to load home.html (GitHub " + resp.status + ")", { status: 502 });
   return new Response(resp.body, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache", "X-Edge-Cache": hit ? "hit" : "miss" } });
 }
 
@@ -383,6 +383,6 @@ export default {
     }
     const listing = await directoryListing(env, path);
     if (listing) return Response.redirect(url.origin + "/" + encodePath(path) + "/",302);
-    return new Response("Not found: " + path,{status:404});
+    return new Response("Not found: " + path + " (GitHub " + upstream.status + ")",{status:404});
   }
 };
