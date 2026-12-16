@@ -12,6 +12,6 @@
   {
     "folder": "Build_03",
     "name": "Build 03",
-    "description": "Build 02 with fewer render passes: the blurred background is rendered at half resolution and every second frame, and bloom is off outside the scenes that need it. Same 2 GB memory budget; for the weakest devices."
+    "description": "Build 02 with fewer render passes: the game's own low graphics tier (bloom only in the scenes that need it, no camera noise or deband pass), the blurred background rendered at half resolution and every second frame, and fewer particles. Same 2 GB memory budget; for the weakest devices."
   }
 ]

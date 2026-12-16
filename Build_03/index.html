@@ -103,7 +103,6 @@
   }
   window.__silksongLowSpec = {
     renderCap: cap,
-    // WebGLLowSpec03's quality controller moves the cap when the GPU is the bottleneck (lines, 0 = native).
     setCap: function (c) { cap = c > 0 ? c : 0; update(); },
     currentCap: function () { return cap; },
     audioRate: rate,
