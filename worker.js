@@ -130,6 +130,21 @@ function proxyHeaders(upstream, type, path, hit) {
   return headers;
 }
 
+// True when the browser's If-None-Match names the response's ETag: it already has these bytes.
+function notModified(request, headers) {
+  const etag = headers.get("ETag"), inm = request.headers.get("If-None-Match");
+  if (!etag || !inm) return false;
+  const bare = t => t.trim().replace(/^W\//, "");
+  return inm.trim() === "*" || inm.split(",").some(t => bare(t) === bare(etag));
+}
+// A 304 answer: the cache headers only, no body. The unread upstream body is cancelled.
+function notModifiedResponse(upstream, headers) {
+  if (upstream.body) upstream.body.cancel().catch(() => {});
+  headers.delete("Content-Length");
+  headers.delete("Content-Encoding");
+  return new Response(null, { status: 304, headers });
+}
+
 // The bundle directory of each build: Build_xx/bundles is a relative symlink to it in the repository.
 const BUNDLE_DIRS = { Build_01: "WebGLBundles", Build_02: "WebGLBundles_LowSpec", Build_03: "WebGLBundles_LowSpec" };
 
@@ -396,6 +411,7 @@ export default {
       const { response: indexResp, hit } = await repoFile(env, ctx, url.origin, indexPath);
       if (indexResp.ok) {
         const headers = proxyHeaders(indexResp, "text/html; charset=utf-8", indexPath, hit);
+        if (notModified(request, headers)) return notModifiedResponse(indexResp, headers);
         return new Response(request.method === "HEAD" ? null : indexResp.body,{status:200,headers});
       }
       const listing = await directoryListing(env, githubPath);
@@ -409,6 +425,7 @@ export default {
       const headers = proxyHeaders(upstream, contentType(path), githubPath, hit);
       if (path.endsWith(".gz")) headers.set("Content-Encoding","gzip");
       else if (path.endsWith(".br")) headers.set("Content-Encoding","br");
+      if (notModified(request, headers)) return notModifiedResponse(upstream, headers);
       return new Response(request.method === "HEAD" ? null : upstream.body,{status:upstream.status,headers});
     }
     // Only a missing file can be a directory; any other failure is reported as it is.
