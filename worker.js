@@ -53,19 +53,31 @@ async function mainSha(env) {
   } catch (e) {}
   return shaMemo.sha || BRANCH;
 }
+// The raw and the JSON form of a file share one GitHub URL, and Cloudflare's subrequest cache ignores
+// Vary: Accept. Without no-store and a distinct URL per form, a JSON (base64) answer cached for one
+// could be returned for the other, and then kept for 30 days in the edge cache as the file itself.
 function githubContents(env, ref, path, accept) {
-  return fetch(`${REPO_API}/contents/${encodePath(path)}?ref=${encodeURIComponent(ref)}`, { headers: ghHeaders(env, accept) });
+  const form = accept === "application/vnd.github.raw" ? "&form=raw" : "&form=json";
+  return fetch(`${REPO_API}/contents/${encodePath(path)}?ref=${encodeURIComponent(ref)}${form}`,
+    { headers: ghHeaders(env, accept), cache: "no-store" });
 }
 // A repository file as { response, hit }: from the edge cache, or read at the current commit and stored.
 async function repoFile(env, ctx, origin, path) {
   const sha = await mainSha(env);
-  const version = path.endsWith(".bundle") ? "b" : sha;
+  // "b2": entries under "b" may hold a base64 JSON body instead of the bundle (see githubContents).
+  const version = path.endsWith(".bundle") ? "b2" : sha;
   const key = new Request(`${origin}/__edge/${version}/${encodePath(path)}`);
   const cache = caches.default;
   const cached = await cache.match(key);
   if (cached) return { response: cached, hit: true };
   const upstream = await githubContents(env, sha, path, "application/vnd.github.raw");
   if (!upstream.ok) return { response: upstream, hit: false };
+  // Never store or serve anything but the raw bytes.
+  const type = upstream.headers.get("Content-Type") || "";
+  if (!type.includes("vnd.github.raw")) {
+    console.log("Not a raw answer for", path, type);
+    return { response: new Response("GitHub answered " + type, { status: 502 }), hit: false };
+  }
   const headers = new Headers({ "Cache-Control": "public, max-age=" + EDGE_TTL });
   for (const name of ["ETag", "Last-Modified", "Content-Length"]) {
     const value = upstream.headers.get(name);
@@ -399,6 +411,8 @@ export default {
       else if (path.endsWith(".br")) headers.set("Content-Encoding","br");
       return new Response(request.method === "HEAD" ? null : upstream.body,{status:upstream.status,headers});
     }
+    // Only a missing file can be a directory; any other failure is reported as it is.
+    if (upstream.status !== 404) return new Response("GitHub " + upstream.status + " for " + path, { status: 502 });
     const listing = await directoryListing(env, path);
     if (listing) return Response.redirect(url.origin + "/" + encodePath(path) + "/",302);
     return new Response("Not found: " + path + " (GitHub " + upstream.status + ")",{status:404});
