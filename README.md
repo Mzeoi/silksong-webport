@@ -21,7 +21,7 @@ Some minor rendering issues may still exist. If you find one, please [open an is
 |-------|-----------------|--------------|
 | **Build_02** | Low-end PCs | Consistently **under 2 GB RAM** per tab, 60fps on a chromebook |
 | **Build_01** | Devices with **8 GB+ RAM** | **2-4.5GB RAM**, better graphics |
-| **Build_03** | Test builds | Test build, don't use!!! Might corrupt your save |
+| **Build_03** | Test builds | Test build, don't use!!! May corrupt your save, back up first |
 
 
 ## 📝 Credits
