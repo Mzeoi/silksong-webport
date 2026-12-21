@@ -19,11 +19,10 @@ Some minor rendering issues may still exist. If you find one, please [open an is
 
 | Build | Recommended for | Memory usage |
 |-------|-----------------|--------------|
-| **Build_02** | Low-end PCs | Consistently **under 2 GB RAM** per tab |
-| **Build_01** | Devices with **8 GB+ RAM** | **2-4.5GB RAM**, but offers a better experience |
+| **Build_02** | Low-end PCs | Consistently **under 2 GB RAM** per tab, 60fps on a chromebook |
+| **Build_01** | Devices with **8 GB+ RAM** | **2-4.5GB RAM**, better graphics |
+| **Build_03** | Test builds | Test build, don't use!!! Might corrupt your save |
 
-- **Low-end device?** Use **Build_02**. It has been heavily optimized.
-- **Have more than 8 GB of RAM?** Try **Build_01** for the best experience.
 
 ## 📝 Credits
 
